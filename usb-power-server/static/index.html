@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USB Power Monitor</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  background: #1a1a1a;
+  color: #d0d0d0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  background: #242424;
+  border-bottom: 1px solid #333;
+  flex-shrink: 0;
+}
+
+header h1 { font-size: 14px; font-weight: 600; color: #e0e0e0; }
+
+#status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #888;
+}
+#status-dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: #555;
+  transition: background 0.3s;
+}
+#status-dot.live { background: #4caf50; box-shadow: 0 0 6px #4caf5080; }
+#status-dot.error { background: #f44336; }
+
+.spacer { flex: 1; }
+
+button {
+  padding: 4px 10px;
+  border: 1px solid #444;
+  border-radius: 4px;
+  background: #2e2e2e;
+  color: #ccc;
+  cursor: pointer;
+  font-size: 12px;
+}
+button:hover { background: #3a3a3a; border-color: #555; }
+button.toggle.active { background: #1e3a5f; border-color: #4d9de0; color: #9dcfff; }
+
+main {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+}
+
+aside {
+  width: 210px;
+  flex-shrink: 0;
+  border-right: 1px solid #333;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+aside h2 {
+  padding: 10px 12px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #666;
+  flex-shrink: 0;
+}
+
+#session-list {
+  list-style: none;
+  overflow-y: auto;
+  flex: 1;
+}
+
+#session-list li {
+  padding: 8px 12px;
+  cursor: pointer;
+  border-bottom: 1px solid #2a2a2a;
+  transition: background 0.15s;
+}
+#session-list li:hover { background: #2a2a2a; }
+#session-list li.active { background: #1e3a5f; border-left: 3px solid #4d9de0; padding-left: 9px; }
+
+.session-name {
+  font-weight: 500;
+  color: #d0d0d0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-meta {
+  font-size: 11px;
+  color: #666;
+  margin-top: 2px;
+}
+
+#chart-container {
+  flex: 1;
+  position: relative;
+}
+#chart { width: 100%; height: 100%; }
+
+#no-data {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #555;
+  font-size: 15px;
+  pointer-events: none;
+}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>⚡ USB Power Monitor</h1>
+  <div id="status">
+    <div id="status-dot"></div>
+    <span id="status-text">Connecting…</span>
+  </div>
+  <div class="spacer"></div>
+  <div id="series-toggle" style="display:flex;gap:6px">
+    <button class="toggle active" data-key="W">W</button>
+    <button class="toggle" data-key="U">U</button>
+    <button class="toggle" data-key="I">I</button>
+  </div>
+  <label id="smooth-label" style="display:flex;align-items:center;gap:7px;font-size:12px;color:#888">
+    Smooth
+    <input id="smooth-slider" type="range" min="1" max="2000" value="1"
+           style="width:100px;accent-color:#4d9de0">
+    <span id="smooth-val" style="min-width:40px;color:#aaa">off</span>
+  </label>
+  <button id="btn-reset">Reset</button>
+</header>
+
+<main>
+  <aside>
+    <h2>Sessions</h2>
+    <ul id="session-list"></ul>
+  </aside>
+  <div id="chart-container">
+    <div id="chart"></div>
+    <div id="no-data">No data yet</div>
+  </div>
+</main>
+
+<script>
+const chart = echarts.init(document.getElementById('chart'), 'dark');
+const noData = document.getElementById('no-data');
+
+const CHAN = {
+  W: { unit: 'W', dec: 3, axis: 0 },
+  U: { unit: 'V', dec: 3, axis: 1 },
+  I: { unit: 'A', dec: 4, axis: 2 },
+};
+// series name → channel key, filled by refreshChart
+const seriesUnit = {};
+
+function makeYAxis(name, position, offset, show) {
+  return {
+    type: 'value', name, show,
+    position, offset: offset ?? 0,
+    min: 0,
+    nameTextStyle: { color: '#666', padding: position === 'right' ? [0, 0, 0, 8] : [0, 8, 0, 0] },
+    axisLabel: { color: '#666' },
+    axisLine: { show: true, lineStyle: { color: '#444' } },
+    splitLine: { lineStyle: { color: '#2a2a2a' } },
+  };
+}
+
+chart.setOption({
+  animation: false,
+  backgroundColor: 'transparent',
+  tooltip: {
+    trigger: 'axis',
+    formatter(params) {
+      const t = (params[0].value[0] / 1000).toFixed(2);
+      const lines = params.map(p => {
+        const key = seriesUnit[p.seriesName] ?? 'W';
+        const { unit, dec } = CHAN[key];
+        return `<span style="color:${p.color}">●</span> ${p.seriesName}: <b>${p.value[1].toFixed(dec)} ${unit}</b>`;
+      });
+      return `<span style="color:#aaa">${t} s</span><br>${lines.join('<br>')}`;
+    },
+    backgroundColor: '#1e1e1e',
+    borderColor: '#444',
+    textStyle: { color: '#d0d0d0', fontSize: 12 },
+  },
+  grid: { top: 20, right: 20, bottom: 60, left: 60 },
+  dataZoom: [
+    { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+    { type: 'slider', xAxisIndex: 0, height: 22, bottom: 8,
+      borderColor: '#444', fillerColor: 'rgba(77,157,224,0.1)',
+      handleStyle: { color: '#4d9de0' }, textStyle: { color: '#666' },
+      labelFormatter: v => (v / 1000).toFixed(1) + 's' },
+  ],
+  xAxis: {
+    type: 'value', min: 'dataMin', max: 'dataMax',
+    axisLabel: { color: '#666', formatter: v => (v / 1000).toFixed(0) + 's' },
+    axisLine: { lineStyle: { color: '#333' } },
+    splitLine: { lineStyle: { color: '#2a2a2a' } },
+  },
+  yAxis: [
+    makeYAxis('W', 'left',  0,   true),
+    makeYAxis('V', 'right', 0,   false),
+    makeYAxis('A', 'right', 65,  false),
+  ],
+  series: [],
+});
+
+window.addEventListener('resize', () => chart.resize());
+
+const visible = { W: true, U: false, I: false };
+let smoothWindow = 1;
+
+document.querySelectorAll('.toggle[data-key]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const k = btn.dataset.key;
+    visible[k] = !visible[k];
+    btn.classList.toggle('active', visible[k]);
+    refreshChart();
+  });
+});
+
+const smoothSlider = document.getElementById('smooth-slider');
+const smoothVal    = document.getElementById('smooth-val');
+smoothSlider.addEventListener('input', () => {
+  smoothWindow = parseInt(smoothSlider.value, 10);
+  smoothVal.textContent = smoothWindow <= 1 ? 'off' : smoothWindow + ' ms';
+  refreshChart();
+});
+
+// prefix-sum moving average, O(n)
+function movingAvg(data, window) {
+  if (window <= 1 || data.length === 0) return data;
+  const half = Math.floor(window / 2);
+  const prefix = new Float64Array(data.length + 1);
+  for (let i = 0; i < data.length; i++) prefix[i + 1] = prefix[i] + data[i][1];
+  return data.map((pt, i) => {
+    const lo = Math.max(0, i - half);
+    const hi = Math.min(data.length - 1, i + half);
+    return [pt[0], (prefix[hi + 1] - prefix[lo]) / (hi - lo + 1)];
+  });
+}
+
+// seriesStore: { deviceName: { W: [[t,v],...], U: [...], I: [...] } }
+let seriesStore = {};
+
+function refreshChart() {
+  const activeKeys = Object.keys(CHAN).filter(k => visible[k]);
+  const rightCount = activeKeys.filter(k => CHAN[k].axis > 0).length;
+
+  // Show/hide Y axes and adjust grid right margin
+  chart.setOption({
+    grid: { right: rightCount === 2 ? 130 : rightCount === 1 ? 65 : 20 },
+    yAxis: [
+      { ...makeYAxis('W', 'left',  0,  visible.W) },
+      { ...makeYAxis('V', 'right', 0,  visible.U) },
+      { ...makeYAxis('A', 'right', 65, visible.I) },
+    ],
+  });
+
+  const series = [];
+  Object.keys(seriesUnit).forEach(k => delete seriesUnit[k]);
+
+  for (const [dev, channels] of Object.entries(seriesStore)) {
+    const multiActive = activeKeys.filter(k => channels[k]?.length).length > 1;
+    for (const key of activeKeys) {
+      const raw = channels[key];
+      if (!raw?.length) continue;
+      const sname = multiActive ? `${dev} (${CHAN[key].unit})` : dev;
+      seriesUnit[sname] = key;
+      series.push({
+        name: sname,
+        type: 'line',
+        yAxisIndex: CHAN[key].axis,
+        data: smoothWindow > 1 ? movingAvg(raw, smoothWindow) : raw,
+        symbol: 'none', large: true, largeThreshold: 2000,
+        sampling: 'average', lineStyle: { width: 1 },
+      });
+    }
+  }
+
+  noData.style.display = series.some(s => s.data.length) ? 'none' : 'flex';
+  chart.setOption({ series }, { replaceMerge: ['series'] });
+}
+
+function setChartData(deviceList) {
+  seriesStore = {};
+  for (const d of deviceList) {
+    seriesStore[d.name] = {
+      W: d.times.map((t, i) => [t, d.powers[i]]),
+      U: d.voltages?.length ? d.times.map((t, i) => [t, d.voltages[i]]) : [],
+      I: d.currents?.length ? d.times.map((t, i) => [t, d.currents[i]]) : [],
+    };
+  }
+  refreshChart();
+}
+
+// ─── WebSocket live feed ──────────────────────────────────────────────────────
+
+let ws = null;
+// liveAccum: { deviceName: { times, voltages, currents, powers } }
+let liveAccum = {};
+let pending = {}; // { deviceName: [{ time_ms, voltage_v, current_a, power_w }, ...] }
+let liveMode = true;
+
+function setStatus(cls, text) {
+  document.getElementById('status-dot').className = cls;
+  document.getElementById('status-text').textContent = text;
+}
+
+function flushPending() {
+  if (!liveMode) return;
+  let changed = false;
+  for (const [dev, pts] of Object.entries(pending)) {
+    if (!pts.length) continue;
+    if (!liveAccum[dev]) liveAccum[dev] = { times: [], voltages: [], currents: [], powers: [] };
+    for (const p of pts) {
+      liveAccum[dev].times.push(p.time_ms);
+      liveAccum[dev].voltages.push(p.voltage_v);
+      liveAccum[dev].currents.push(p.current_a);
+      liveAccum[dev].powers.push(p.power_w);
+    }
+    pending[dev] = [];
+    changed = true;
+  }
+  if (changed) {
+    setChartData(Object.entries(liveAccum).map(([name, ch]) => ({
+      name, times: ch.times, voltages: ch.voltages, currents: ch.currents, powers: ch.powers,
+    })));
+  }
+}
+
+function connectWS() {
+  ws = new WebSocket(`ws://${location.host}/stream`);
+  ws.onopen = () => setStatus('live', 'Live');
+  ws.onmessage = ({ data }) => {
+    if (!liveMode) return;
+    const msg = JSON.parse(data);
+    if (!pending[msg.device]) pending[msg.device] = [];
+    pending[msg.device].push(msg);
+  };
+  ws.onclose = () => {
+    setStatus('error', 'Disconnected — retrying…');
+    setTimeout(connectWS, 2000);
+  };
+  ws.onerror = () => ws.close();
+}
+
+setInterval(flushPending, 200);
+connectWS();
+
+// ─── Sessions sidebar ─────────────────────────────────────────────────────────
+
+let activeId = 'live';
+
+function fmt(ms) {
+  return new Date(ms).toLocaleString(undefined,
+    { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function dur(ms) {
+  if (ms == null) return '';
+  const s = ms / 1000;
+  return s < 60 ? s.toFixed(1) + ' s' : (s / 60).toFixed(1) + ' min';
+}
+
+async function loadSessions() {
+  try {
+    const list = await fetch('/sessions').then(r => r.json());
+    renderSidebar(list);
+  } catch { /* ignore */ }
+}
+
+function renderSidebar(sessions) {
+  const ul = document.getElementById('session-list');
+  const top = ul.scrollTop;
+  ul.innerHTML = '';
+
+  const liveLi = mkLi('live', '● Live', 'current recording');
+  ul.appendChild(liveLi);
+
+  for (const s of sessions) {
+    ul.appendChild(mkLi(
+      s.id,
+      s.device_name,
+      `${fmt(s.start_ms)} · ${dur(s.duration_ms)} · ${s.sample_count.toLocaleString()} samples`,
+    ));
+  }
+  ul.scrollTop = top;
+}
+
+function mkLi(id, name, meta) {
+  const li = document.createElement('li');
+  if (id === activeId) li.classList.add('active');
+  li.innerHTML = `<div class="session-name" title="${name}">${name}</div>
+                  <div class="session-meta">${meta}</div>`;
+  li.addEventListener('click', () => activate(id, li));
+  return li;
+}
+
+async function activate(id, li) {
+  document.querySelectorAll('#session-list li').forEach(l => l.classList.remove('active'));
+  li.classList.add('active');
+  activeId = id;
+
+  if (id === 'live') {
+    liveMode = true;
+    setStatus(ws?.readyState === 1 ? 'live' : 'error', ws?.readyState === 1 ? 'Live' : 'Connecting…');
+    setChartData(Object.entries(liveAccum).map(([name, ch]) => ({
+      name, times: ch.times, voltages: ch.voltages, currents: ch.currents, powers: ch.powers,
+    })));
+    return;
+  }
+
+  liveMode = false;
+  setStatus('', 'Viewing saved session');
+  try {
+    const devices = await fetch(`/sessions/${encodeURIComponent(id)}`).then(r => r.json());
+    setChartData(devices.map(d => ({
+      name: d.deviceName,
+      times: d.sampleTimes,
+      voltages: d.voltages,
+      currents: d.currents,
+      powers: d.samples,
+    })));
+  } catch {
+    setStatus('error', 'Failed to load session');
+  }
+}
+
+loadSessions();
+setInterval(loadSessions, 5000);
+
+// ─── Reset ────────────────────────────────────────────────────────────────────
+
+document.getElementById('btn-reset').addEventListener('click', async () => {
+  await fetch('/reset');
+  liveAccum = {};
+  pending = {};
+  if (liveMode) setChartData({});
+  await loadSessions();
+});
+</script>
+</body>
+</html>

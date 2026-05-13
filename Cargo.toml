@@ -1,0 +1,3 @@
+[workspace]
+members = ["usb-power-meter", "usb-power-server"]
+resolver = "2"
